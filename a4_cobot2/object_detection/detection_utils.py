@@ -212,8 +212,10 @@ def deproject_mask_to_base(mask, depth_frame, intrinsics, base_to_camera_matrix)
     return base_h[:3].T  # (N, 3) mm
 
 
-# 자세별로 모인 물체({name, cloud, ...})들 중, bbox 면적 × confidence 점수가 가장 높은 자세 하나만 골라 사용한다.
-# (클라우드를 합치지 않고 그 자세의 cloud/box/confidence를 그대로 쓴다 → position/angle/size 전부 그 자세 기준.)
+# 자세별로 모인 같은 이름 물체의 point cloud를 전부 vstack으로 합쳐서 사용한다.
+# (cloud는 이미 base 좌표계(mm)라 3자세를 그냥 이어붙이면 정렬돼 합쳐진다
+#  → position/angle/size 전부 합쳐진 전체 cloud 기준. occlusion이 줄어 형상이 더 완전해진다.)
+# box/confidence 메타는 대표값이 하나 필요하므로 bbox 면적 × confidence 최고 자세 것을 남긴다.
 def merge_clouds_by_name(items):
     def pose_score(o):
         b = o.get("box")
@@ -228,12 +230,12 @@ def merge_clouds_by_name(items):
 
     merged = {}
     for name, group in groups.items():
-        best = max(group, key=pose_score)  # bbox 면적 × confidence 최고 자세 선택
+        best = max(group, key=pose_score)  # 대표 메타(box/confidence)용 최고 자세
         merged[name] = {
             "class_id": best["class_id"],
             "confidence": best["confidence"],
             "box": best["box"],
-            "cloud": best["cloud"],  # vstack 병합 대신 그 자세 cloud 하나만
+            "cloud": np.vstack([o["cloud"] for o in group]),  # 3자세 cloud 전부 합침
             "count": len(group),
         }
     return merged
@@ -319,3 +321,33 @@ def footprint_extent(points_base, angle_deg, percentile=(2.0, 98.0)):
     length = float(np.percentile(proj_major, hi) - np.percentile(proj_major, lo))
     width = float(np.percentile(proj_minor, hi) - np.percentile(proj_minor, lo))
     return width, length
+
+
+# 자세별로 다른 색을 입힌 base point cloud를 하나의 .ply로 저장한다(3자세 정렬 확인용).
+# clouds_by_pose: [(pose_index, cloud(N,3) mm), ...]
+# 자세0=빨강, 1=초록, 2=파랑 ... 색이 서로 겹쳐 보이면 3자세가 base 좌표계에서 잘 정렬된 것이다.
+# 좌표는 mm 그대로 저장한다(뷰어에서 상대 위치만 보면 되므로 단위 변환 불필요).
+def save_pose_colored_cloud_ply(clouds_by_pose, path):
+    pose_colors = [
+        [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0],
+        [1.0, 1.0, 0.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0],
+    ]
+
+    all_pts = []
+    all_col = []
+    for pose_index, cloud in clouds_by_pose:
+        cloud = np.asarray(cloud)
+        if cloud.ndim != 2 or len(cloud) == 0:
+            continue
+        color = pose_colors[int(pose_index) % len(pose_colors)]
+        all_pts.append(cloud)
+        all_col.append(np.tile(color, (len(cloud), 1)))
+
+    if not all_pts:
+        return False
+
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(np.vstack(all_pts))
+    pcd.colors = o3d.utility.Vector3dVector(np.vstack(all_col))
+    o3d.io.write_point_cloud(path, pcd)
+    return True
